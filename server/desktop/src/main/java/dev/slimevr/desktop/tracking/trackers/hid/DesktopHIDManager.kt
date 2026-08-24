@@ -8,6 +8,9 @@ import dev.slimevr.tracking.trackers.TrackerStatus
 import dev.slimevr.tracking.trackers.hid.HIDCommon
 import dev.slimevr.tracking.trackers.hid.HIDCommon.Companion.PACKET_SIZE
 import dev.slimevr.tracking.trackers.hid.HIDDevice
+import dev.slimevr.tracking.trackers.hid.HIDReportDecoder
+import dev.slimevr.tracking.trackers.hid.HIDSequenceDecision
+import dev.slimevr.tracking.trackers.hid.HIDSequenceDeduplicator
 import io.eiren.util.logging.LogManager
 import org.hid4java.HidDevice
 import org.hid4java.HidException
@@ -30,9 +33,26 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 	private val devices: MutableList<HIDDevice> = mutableListOf()
 	private val devicesBySerial: MutableMap<String, MutableList<Int>> = HashMap()
 	private val devicesByHID: MutableMap<HidDevice, MutableList<Int>> = HashMap()
+	private val localDevicesBySerial: MutableMap<String, MutableMap<Int, Int>> = HashMap()
+	private val localDevicesByHID: MutableMap<HidDevice, MutableMap<Int, Int>> = HashMap()
+	private val devicesByAddress: MutableMap<Long, Int> = HashMap()
+	private val receiverSourcesByDevice: MutableMap<Int, MutableSet<HidDevice>> = HashMap()
 	private val lastDataByHID: MutableMap<HidDevice, Int> = HashMap()
+	private val sequenceDeduplicator = HIDSequenceDeduplicator()
+	private val receiverSequenceDeduplicators: MutableMap<String, HIDSequenceDeduplicator> = HashMap()
+	private val metricsByReceiver: MutableMap<String, ReceiverMetrics> = HashMap()
+	private var lastMetricsLogMs = 0L
 	private val hidServicesSpecification = HidServicesSpecification()
 	private var hidServices: HidServices? = null
+
+	private data class ReceiverMetrics(
+		var received: Long = 0,
+		var accepted: Long = 0,
+		var duplicates: Long = 0,
+		var stale: Long = 0,
+		var crcErrors: Long = 0,
+		var sequenceMissing: Long = 0,
+	)
 
 	init {
 		hidServicesSpecification.setAutoStart(false)
@@ -56,9 +76,11 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 
 	private fun onHidDeviceReattached(hidDevice: HidDevice, deviceList: MutableList<Int>, serial: String) {
 		this.devicesByHID[hidDevice] = deviceList
+		this.localDevicesByHID[hidDevice] = this.localDevicesBySerial.getOrPut(serial) { HashMap() }
 		this.lastDataByHID[hidDevice] = 0
 		synchronized(this.devices) {
 			for (id in deviceList) {
+			receiverSourcesByDevice.getOrPut(id) { mutableSetOf() }.add(hidDevice)
 				val device = this.devices[id]
 				for (value in device.trackers.values) {
 					if (value.status == TrackerStatus.DISCONNECTED) {
@@ -93,6 +115,9 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 			val list: MutableList<Int> = mutableListOf()
 			this.devicesBySerial[serial] = list
 			this.devicesByHID[hidDevice] = list
+			val localDevices: MutableMap<Int, Int> = HashMap()
+			this.localDevicesBySerial[serial] = localDevices
+			this.localDevicesByHID[hidDevice] = localDevices
 			this.lastDataByHID[hidDevice] = 0 // initialize last data received
 			LogManager.info("[TrackerServer] (Probably) Compatible HID device detected: $serial")
 		}
@@ -102,6 +127,9 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 		this.devicesByHID[hidDevice]?.let {
 			synchronized(this.devices) {
 				for (id in it) {
+					val sources = receiverSourcesByDevice[id]
+					sources?.remove(hidDevice)
+					if (!sources.isNullOrEmpty()) continue
 					val device = this.devices[id]
 					for (value in device.trackers.values) {
 						if (value.status == TrackerStatus.OK) {
@@ -112,7 +140,62 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 				}
 			}
 			this.devicesByHID.remove(hidDevice)
+			this.localDevicesByHID.remove(hidDevice)
 			LogManager.info("[TrackerServer] Linked HID device removed: ${hidDevice.serialNumber}")
+		}
+	}
+
+	private fun registerDevice(
+		hidDevice: HidDevice,
+		deviceList: MutableList<Int>,
+		deviceId: Int,
+		address: Long,
+	): HIDDevice {
+		val serial = hidDevice.serialNumber ?: "Unknown HID Device"
+		val deviceName = String.format("%012X", address)
+		synchronized(devices) {
+			val deviceIndex = devicesByAddress[address] ?: run {
+				val device = HIDDevice(deviceId)
+				device.name = deviceName
+				device.manufacturer = "HID Device"
+				device.hardwareIdentifier = deviceName
+				devices.add(device)
+				val newIndex = devices.lastIndex
+				devicesByAddress[address] = newIndex
+				VRServer.instance.deviceManager.addDevice(device)
+				LogManager.info("[TrackerServer] Added shared HID device $deviceName from $serial, id $deviceId")
+				newIndex
+			}
+
+			val localMap = localDevicesByHID.getOrPut(hidDevice) { HashMap() }
+			val previousIndex = localMap.put(deviceId, deviceIndex)
+			if (previousIndex != null && previousIndex != deviceIndex &&
+				localMap.values.none { it == previousIndex }) {
+				receiverSourcesByDevice[previousIndex]?.remove(hidDevice)
+				deviceList.remove(previousIndex)
+			}
+			if (!deviceList.contains(deviceIndex)) deviceList.add(deviceIndex)
+			receiverSourcesByDevice.getOrPut(deviceIndex) { mutableSetOf() }.add(hidDevice)
+			return devices[deviceIndex]
+		}
+	}
+
+	private fun lookupDevice(hidDevice: HidDevice, deviceId: Int): HIDDevice? = synchronized(devices) {
+		localDevicesByHID[hidDevice]?.get(deviceId)?.let { devices.getOrNull(it) }
+	}
+
+	private fun receiverKey(hidDevice: HidDevice): String =
+		hidDevice.serialNumber ?: "unknown-${System.identityHashCode(hidDevice)}"
+
+	private fun logDiversityMetrics(nowMs: Long) {
+		if (nowMs - lastMetricsLogMs < 5000) return
+		lastMetricsLogMs = nowMs
+		for ((receiver, metrics) in metricsByReceiver) {
+			LogManager.info(
+				"[TrackerServer] HID diversity $receiver: received=${metrics.received}, " +
+					"accepted=${metrics.accepted}, duplicates=${metrics.duplicates}, stale=${metrics.stale}, " +
+					"crcErrors=${metrics.crcErrors}, sequenceMissing=${metrics.sequenceMissing}",
+			)
 		}
 	}
 
@@ -183,40 +266,78 @@ class DesktopHIDManager(name: String, private val trackersConsumer: Consumer<Tra
 					}
 					devicesDataReceived = true // Data is received and is valid (not malformed)
 					lastDataByHID[hidDevice] = 0 // reset last data received
-					val packetCount = dataReceived.size / PACKET_SIZE
-					var i = 0
-					while (i < packetCount * PACKET_SIZE) {
+					for (record in HIDReportDecoder.decode(dataReceived)) {
+						val recordData = record.data
+						val metadata = record.metadata
+						val receiver = receiverKey(hidDevice)
+						val diversityMetrics = if (metadata?.rfV2 == true) {
+							metricsByReceiver.getOrPut(receiver) { ReceiverMetrics() }.also { it.received++ }
+						} else {
+							null
+						}
+						if (metadata?.rfV2 == true && (!metadata.crcValid || !metadata.sequenceValid)) {
+							if (!metadata.crcValid) requireNotNull(diversityMetrics).crcErrors++
+							continue
+						}
 						// Common packet data
-						val packetType = dataReceived[i].toUByte().toInt()
-						val id = dataReceived[i + 1].toUByte().toInt()
+						val packetType = recordData[0].toUByte().toInt()
+						val id = recordData[1].toUByte().toInt()
 						val deviceId = id
 
 						// Register device
 						if (packetType == 255) { // device register packet from receiver
-							val buffer = ByteBuffer.wrap(dataReceived, i + 2, 8)
+							val buffer = ByteBuffer.wrap(recordData, 2, 8)
 							buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
 							val addr = buffer.getLong() and 0xFFFFFFFFFFFF
-							val deviceName = String.format("%012X", addr)
-							HIDCommon.deviceIdLookup(devices, hidDevice.serialNumber, deviceId, deviceName, deviceList) // register device
-							// server wants tracker to be unique, so use combination of hid serial and full id
-							i += PACKET_SIZE
+							if (addr != 0L) registerDevice(hidDevice, deviceList, deviceId, addr)
 							continue
 						}
 
-						val device: HIDDevice? = HIDCommon.deviceIdLookup(devices, hidDevice.serialNumber, deviceId, null, deviceList)
+						val device: HIDDevice? = lookupDevice(hidDevice, deviceId)
 						if (device == null) { // not registered yet
-							i += PACKET_SIZE
 							continue
 						}
 
-						HIDCommon.processPacket(dataReceived, i, packetType, device, q, a, m, trackersConsumer)
-						i += PACKET_SIZE
+						if (metadata?.rfV2 == true) {
+							val metrics = requireNotNull(diversityMetrics)
+							val address = device.hardwareIdentifier.toLongOrNull(16) ?: continue
+							val nowMs = System.nanoTime() / 1_000_000
+							val receiverResult = receiverSequenceDeduplicators
+								.getOrPut(receiver) { HIDSequenceDeduplicator() }
+								.evaluate(address, metadata.sequence, nowMs)
+							if (receiverResult.decision == HIDSequenceDecision.ACCEPTED) {
+								metrics.sequenceMissing += receiverResult.missingPackets.toLong()
+							}
+							val result = sequenceDeduplicator.evaluate(
+								address,
+								metadata.sequence,
+								nowMs,
+							)
+							when (result.decision) {
+								HIDSequenceDecision.ACCEPTED -> {
+									metrics.accepted++
+								}
+								HIDSequenceDecision.DUPLICATE -> {
+									metrics.duplicates++
+									continue
+								}
+								HIDSequenceDecision.STALE -> {
+									metrics.stale++
+									continue
+								}
+							}
+						}
+
+						HIDCommon.processPacket(recordData, 0, packetType, device, q, a, m, trackersConsumer)
+						if (metadata?.rfV2 == true) {
+							device.getTracker(0)?.signalStrength = -metadata.rssi
+						}
 					}
-					// LogManager.info("[TrackerServer] HID received $packetCount tracker packets")
 				} else {
 					lastDataByHID[hidDevice] = lastDataByHID.getOrDefault(hidDevice, 0) + 1
 				}
 			}
+			logDiversityMetrics(System.nanoTime() / 1_000_000)
 			if (!devicesPresent) {
 				sleep(10) // No hid device, "empty loop" so sleep to save the poor cpu
 			} else if (!devicesDataReceived) {

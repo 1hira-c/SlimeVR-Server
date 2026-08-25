@@ -49,7 +49,7 @@ fun startVRServer(activity: AppCompatActivity) {
 			// Start service for USB HID trackers
 			val androidHidManager = AndroidHIDManager(
 				"Sensors HID service",
-				{ tracker: Tracker -> vrServer.registerTracker(tracker) },
+				vrServer.smolReceiverHub,
 				activity,
 			)
 			androidHidManager.start()

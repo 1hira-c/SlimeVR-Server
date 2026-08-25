@@ -31,6 +31,7 @@ import dev.slimevr.status.StatusSystem
 import dev.slimevr.tracking.processor.HumanPoseManager
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton
 import dev.slimevr.tracking.trackers.*
+import dev.slimevr.tracking.trackers.smol.SmolReceiverHub
 import dev.slimevr.tracking.trackers.udp.TrackersUDPServer
 import dev.slimevr.trackingchecklist.TrackingChecklistManager
 import dev.slimevr.util.ann.VRServerThread
@@ -73,6 +74,7 @@ class VRServer @JvmOverloads constructor(
 	val humanPoseManager: HumanPoseManager
 	private val trackers: MutableList<Tracker> = FastList()
 	val trackersServer: TrackersUDPServer
+	val smolReceiverHub: SmolReceiverHub
 	private val bridges: MutableList<Bridge> = FastList()
 	private val tasks: Queue<Runnable> = LinkedBlockingQueue()
 	private val newTrackersConsumers: MutableList<Consumer<Tracker>> = FastList()
@@ -135,6 +137,10 @@ class VRServer @JvmOverloads constructor(
 
 	init {
 		deviceManager = DeviceManager(this)
+		smolReceiverHub = SmolReceiverHub(
+			{ tracker: Tracker -> registerTracker(tracker) },
+			{ device: Device -> deviceManager.addDevice(device) },
+		)
 		serialHandler = serialHandlerProvider(this)
 		serialFlashingHandler = flashingHandlerProvider(this)
 		provisioningHandler = ProvisioningHandler(this)
@@ -156,6 +162,7 @@ class VRServer @JvmOverloads constructor(
 		trackersServer = TrackersUDPServer(
 			trackerPort,
 			"Sensors UDP server",
+			smolReceiverHub,
 		) { tracker: Tracker -> registerTracker(tracker) }
 
 		// Start bridges and WebSocket server

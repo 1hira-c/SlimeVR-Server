@@ -11,246 +11,135 @@ import androidx.core.content.ContextCompat
 import dev.slimevr.VRServer
 import dev.slimevr.config.config
 import dev.slimevr.tracking.trackers.Device
-import dev.slimevr.tracking.trackers.Tracker
-import dev.slimevr.tracking.trackers.TrackerStatus
 import dev.slimevr.tracking.trackers.hid.HIDCommon
 import dev.slimevr.tracking.trackers.hid.HIDCommon.Companion.PACKET_SIZE
-import dev.slimevr.tracking.trackers.hid.HIDDevice
+import dev.slimevr.tracking.trackers.smol.SmolReceiverHub
 import io.eiren.util.logging.LogManager
-import java.nio.ByteBuffer
-import java.util.function.Consumer
 
 const val ACTION_USB_PERMISSION = "dev.slimevr.USB_PERMISSION"
 
-/**
- * Handles Android USB Host HID dongles and receives tracker data from them.
- */
+/** Handles Android USB Host HID dongles through the shared receiver hub. */
 class AndroidHIDManager(
 	name: String,
-	private val trackersConsumer: Consumer<Tracker>,
+	private val receiverHub: SmolReceiverHub,
 	private val context: Context,
 ) : Thread(name) {
-	private val devices: MutableList<HIDDevice> = mutableListOf()
-	private val devicesBySerial: MutableMap<String, MutableList<Int>> = HashMap()
-	private val devicesByHID: MutableMap<UsbDevice, MutableList<Int>> = HashMap()
+	private val sourceByHID: MutableMap<UsbDevice, String> = HashMap()
 	private val connByHID: MutableMap<UsbDevice, AndroidHIDDevice> = HashMap()
 	private val lastDataByHID: MutableMap<UsbDevice, Int> = HashMap()
-	private val usbManager: UsbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+	private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
 
 	val usbReceiver: BroadcastReceiver = object : BroadcastReceiver() {
 		override fun onReceive(context: Context, intent: Intent) {
 			when (intent.action) {
-				UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+				UsbManager.ACTION_USB_DEVICE_ATTACHED ->
 					(intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as UsbDevice?)?.let {
 						checkConfigureDevice(it, requestPermission = true)
 					}
-				}
 
-				UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-					(intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as UsbDevice?)?.let {
-						removeDevice(it)
-					}
-				}
+				UsbManager.ACTION_USB_DEVICE_DETACHED ->
+					(intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as UsbDevice?)?.let { removeDevice(it) }
 
-				ACTION_USB_PERMISSION -> {
-					deviceEnumerate(false)
-				}
+				ACTION_USB_PERMISSION -> deviceEnumerate(false)
 			}
 		}
 	}
 
-	private fun proceedWithDeviceConfiguration(hidDevice: UsbDevice) {
-		// This is the original logic from checkConfigureDevice after permission is confirmed
-		LogManager.info("[TrackerServer] USB Permission granted for ${hidDevice.deviceName}. Proceeding with configuration.")
+	private fun sourceId(device: UsbDevice): String = "hid:android:${device.serialNumber ?: device.deviceName}"
 
-		// Close any existing connection (do we still have one?)
-		this.connByHID[hidDevice]?.close()
-		// Open new HID connection with USB device
-		this.connByHID[hidDevice] = AndroidHIDDevice(hidDevice, usbManager)
-
-		val serial = hidDevice.serialNumber ?: "Unknown USB Device ${hidDevice.deviceId}"
-		this.devicesBySerial[serial]?.let {
-			this.devicesByHID[hidDevice] = it
-			this.lastDataByHID[hidDevice] = 0
-			synchronized(this.devices) {
-				for (id in it) {
-					val device = this.devices[id]
-					for (value in device.trackers.values) {
-						if (value.status == TrackerStatus.DISCONNECTED) value.status = TrackerStatus.OK
-					}
-				}
-			}
-			LogManager.info("[TrackerServer] Linked HID device reattached: $serial")
-			return
-		}
-
-		val list: MutableList<Int> = mutableListOf()
-		this.devicesBySerial[serial] = list
-		this.devicesByHID[hidDevice] = list
-		this.lastDataByHID[hidDevice] = 0 // initialize last data received
-		LogManager.info("[TrackerServer] (Probably) Compatible HID device detected: $serial")
-	}
-
-	fun checkConfigureDevice(usbDevice: UsbDevice, requestPermission: Boolean = false) {
-		if (HIDCommon.matchesAny(usbDevice.vendorId, usbDevice.productId)) {
-			if (usbManager.hasPermission(usbDevice)) {
-				LogManager.info("[TrackerServer] Already have permission for ${usbDevice.deviceName}")
-				proceedWithDeviceConfiguration(usbDevice)
-			} else if (requestPermission) {
-				LogManager.info("[TrackerServer] Requesting permission for ${usbDevice.deviceName}")
-				val permissionIntent = PendingIntent.getBroadcast(
-					context,
-					0,
-					Intent(ACTION_USB_PERMISSION).apply { setPackage(context.packageName) }, // Explicitly set package
-					PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-				)
-				usbManager.requestPermission(usbDevice, permissionIntent)
-			}
+	private fun proceedWithDeviceConfiguration(device: UsbDevice) {
+		LogManager.info("[TrackerServer] USB permission granted for ${device.deviceName}")
+		synchronized(sourceByHID) {
+			connByHID.remove(device)?.close()
+			connByHID[device] = AndroidHIDDevice(device, usbManager)
+			val source = sourceId(device)
+			sourceByHID[device] = source
+			lastDataByHID[device] = 0
+			receiverHub.sourceConnected(source)
 		}
 	}
 
-	private fun removeDevice(hidDevice: UsbDevice) {
-		this.devicesByHID[hidDevice]?.let {
-			synchronized(this.devices) {
-				for (id in it) {
-					val device = this.devices[id]
-					for (value in device.trackers.values) {
-						if (value.status == TrackerStatus.OK) {
-							value.status =
-								TrackerStatus.DISCONNECTED
-						}
-					}
-				}
-			}
+	fun checkConfigureDevice(device: UsbDevice, requestPermission: Boolean = false) {
+		if (!HIDCommon.matchesAny(device.vendorId, device.productId)) return
+		if (usbManager.hasPermission(device)) {
+			proceedWithDeviceConfiguration(device)
+		} else if (requestPermission) {
+			val permissionIntent = PendingIntent.getBroadcast(
+				context,
+				0,
+				Intent(ACTION_USB_PERMISSION).apply { setPackage(context.packageName) },
+				PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+			)
+			usbManager.requestPermission(device, permissionIntent)
+		}
+	}
 
-			this.devicesByHID.remove(hidDevice)
-
-			val oldConn = this.connByHID.remove(hidDevice)
-			val serial = oldConn?.serialNumber ?: "Unknown"
-			oldConn?.close()
-
-			LogManager.info("[TrackerServer] Linked HID device removed: $serial")
+	private fun removeDevice(device: UsbDevice) {
+		synchronized(sourceByHID) {
+			sourceByHID.remove(device)?.let(receiverHub::sourceDisconnected)
+			lastDataByHID.remove(device)
+			val oldConnection = connByHID.remove(device)
+			val serial = oldConnection?.serialNumber ?: "Unknown"
+			oldConnection?.close()
+			LogManager.info("[TrackerServer] HID device removed: $serial")
 		}
 	}
 
 	private fun dataRead() {
-		synchronized(devicesByHID) {
-			var devicesPresent = false
-			var devicesDataReceived = false
-			val q = intArrayOf(0, 0, 0, 0)
-			val a = intArrayOf(0, 0, 0)
-			val m = intArrayOf(0, 0, 0)
-			for ((hidDevice, deviceList) in devicesByHID) {
-				val dataReceived = ByteArray(64)
-				val conn = connByHID[hidDevice]!!
-				val dataRead = conn.deviceConnection.bulkTransfer(conn.endpointIn, dataReceived, dataReceived.size, 0)
-
-				// LogManager.info("[TrackerServer] HID data read ($dataRead bytes): ${dataReceived.contentToString()}")
-
-				devicesPresent = true // Even if the device has no data
-				if (dataRead > 0) {
-					// Process data
-					// The data is always received as 64 bytes, this check no longer works
-					if (dataRead % PACKET_SIZE != 0) {
+		synchronized(sourceByHID) {
+			var anyData = false
+			for ((device, source) in sourceByHID) {
+				val data = ByteArray(64)
+				val connection = connByHID[device] ?: continue
+				val count = connection.deviceConnection.bulkTransfer(connection.endpointIn, data, data.size, 0)
+				if (count > 0) {
+					if (count % PACKET_SIZE != 0) {
 						LogManager.info("[TrackerServer] Malformed HID packet, ignoring")
-						continue // Don't continue with this data
+						continue
 					}
-					devicesDataReceived = true // Data is received and is valid (not malformed)
-					lastDataByHID[hidDevice] = 0 // reset last data received
-					val packetCount = dataRead / PACKET_SIZE
-					var i = 0
-					while (i < packetCount * PACKET_SIZE) {
-						// Common packet data
-						val packetType = dataReceived[i].toUByte().toInt()
-						val id = dataReceived[i + 1].toUByte().toInt()
-						val deviceId = id
-
-						// Register device
-						if (packetType == 255) { // device register packet from receiver
-							val buffer = ByteBuffer.wrap(dataReceived, i + 2, 8)
-							buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
-							val addr = buffer.getLong() and 0xFFFFFFFFFFFF
-							val deviceName = String.format("%012X", addr)
-							HIDCommon.deviceIdLookup(devices, hidDevice.serialNumber, deviceId, deviceName, deviceList) // register device
-							// server wants tracker to be unique, so use combination of hid serial and full id
-							i += PACKET_SIZE
-							continue
-						}
-
-						val device: HIDDevice? = HIDCommon.deviceIdLookup(devices, hidDevice.serialNumber, deviceId, null, deviceList)
-						if (device == null) { // not registered yet
-							i += PACKET_SIZE
-							continue
-						}
-
-						HIDCommon.processPacket(dataReceived, i, packetType, device, q, a, m, trackersConsumer)
-						i += PACKET_SIZE
-					}
-					// LogManager.info("[TrackerServer] HID received $packetCount tracker packets")
+					anyData = true
+					lastDataByHID[device] = 0
+					receiverHub.ingest(source, data.copyOf(count))
 				} else {
-					lastDataByHID[hidDevice] = lastDataByHID.getOrDefault(hidDevice, 0) + 1 // increment last data received
+					lastDataByHID[device] = lastDataByHID.getOrDefault(device, 0) + 1
 				}
 			}
-			if (!devicesPresent) {
-				sleep(10) // No hid device, "empty loop" so sleep to save the poor cpu
-			} else if (!devicesDataReceived) {
-				sleep(1) // read has no timeout, no data also causes an "empty loop"
+			when {
+				sourceByHID.isEmpty() -> sleep(10)
+				!anyData -> sleep(1)
 			}
 		}
 	}
 
 	private fun deviceEnumerate(requestPermission: Boolean = false) {
-		val trackersOverHID: Boolean = VRServer.instance.configManager.vrConfig.hidConfig.trackersOverHID
-		val hidDeviceList: MutableList<UsbDevice> = usbManager.deviceList.values.filter {
-			HIDCommon.matchesReceiver(it.vendorId, it.productId) || (trackersOverHID && HIDCommon.matchesTracker(it.vendorId, it.productId))
+		val trackersOverHID = VRServer.instance.configManager.vrConfig.hidConfig.trackersOverHID
+		val devices = usbManager.deviceList.values.filter {
+			HIDCommon.matchesReceiver(it.vendorId, it.productId) ||
+				(trackersOverHID && HIDCommon.matchesTracker(it.vendorId, it.productId))
 		}.toMutableList()
-		synchronized(devicesByHID) {
-			// Work on devicesByHid and add/remove as necessary
-			val removeList: MutableList<UsbDevice> = devicesByHID.keys.toMutableList()
-			removeList.removeAll(hidDeviceList)
-			for (device in removeList) {
-				removeDevice(device)
-			}
-
-			hidDeviceList.removeAll(devicesByHID.keys) // addList
-			for (device in hidDeviceList) {
-				// This will handle permission check/request
-				checkConfigureDevice(device, requestPermission)
-			}
+		synchronized(sourceByHID) {
+			val removed = sourceByHID.keys.toMutableList().apply { removeAll(devices) }
+			for (device in removed) removeDevice(device)
+			devices.removeAll(sourceByHID.keys)
+			for (device in devices) checkConfigureDevice(device, requestPermission)
 		}
 	}
 
 	override fun run() {
-		val intentFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-		intentFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-		intentFilter.addAction(ACTION_USB_PERMISSION)
-
-		// Listen for USB device attach/detach
-		ContextCompat.registerReceiver(
-			context,
-			usbReceiver,
-			intentFilter,
-			ContextCompat.RECEIVER_NOT_EXPORTED,
-		)
-
-		// Enumerate existing devices
+		val filter = IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED).apply {
+			addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+			addAction(ACTION_USB_PERMISSION)
+		}
+		ContextCompat.registerReceiver(context, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 		deviceEnumerate(true)
-
-		// Data read loop
-		while (true) {
+		while (!isInterrupted) {
 			try {
-				sleep(0) // Possible performance impact
-			} catch (e: InterruptedException) {
-				currentThread().interrupt()
-				break
+				dataRead()
+			} catch (_: InterruptedException) {
+				interrupt()
 			}
-			dataRead() // not in try catch?
 		}
 	}
 
-	fun getDevices(): List<Device> = devices
-
-	companion object {
-		private const val resetSourceName = "TrackerServer"
-	}
+	fun getDevices(): List<Device> = receiverHub.getDevices()
 }

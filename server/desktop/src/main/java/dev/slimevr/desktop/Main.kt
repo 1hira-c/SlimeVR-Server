@@ -174,7 +174,8 @@ fun main(args: Array<String>) {
 		// Start service for USB HID trackers
 		DesktopHIDManager(
 			"Sensors HID service",
-		) { tracker: Tracker -> vrServer.registerTracker(tracker) }
+			vrServer.smolReceiverHub,
+		)
 
 		Keybinding(vrServer)
 		val scanner = thread {

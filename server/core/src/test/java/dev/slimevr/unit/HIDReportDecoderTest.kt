@@ -7,6 +7,18 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HIDReportDecoderTest {
+	private fun String.hexBytes(): ByteArray = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+	@Test
+	fun `shared Smol report golden vector decodes`() {
+		val report = "0102030405060708090a0b0c0d0e0f10ff02112233445566000000000000000000000000000000000000000000000000faffd60101fe2a07000000000000006d".hexBytes()
+		val decoded = HIDReportDecoder.decode(report)
+		assertEquals(3, decoded.size)
+		assertEquals(254, decoded[0].metadata?.sequence)
+		assertEquals(42, decoded[0].metadata?.rssi)
+		assertEquals(255, decoded[1].data[0].toUByte().toInt())
+	}
+
 	@Test
 	fun `legacy report retains all four records`() {
 		val report = ByteArray(64)

@@ -6,6 +6,11 @@ import dev.slimevr.VRServer
 import dev.slimevr.config.config
 import dev.slimevr.protocol.rpc.MAG_TIMEOUT
 import dev.slimevr.tracking.trackers.*
+import dev.slimevr.tracking.trackers.smol.SmolGatewayDatagramGate
+import dev.slimevr.tracking.trackers.smol.SmolGatewayKind
+import dev.slimevr.tracking.trackers.smol.SmolGatewayMessage
+import dev.slimevr.tracking.trackers.smol.SmolGatewayProtocol
+import dev.slimevr.tracking.trackers.smol.SmolReceiverHub
 import io.eiren.util.Util
 import io.eiren.util.collections.FastList
 import io.eiren.util.logging.LogManager
@@ -31,7 +36,12 @@ import kotlin.coroutines.resume
 /**
  * Receives trackers data by UDP using extended owoTrack protocol.
  */
-class TrackersUDPServer(private val port: Int, name: String, private val trackersConsumer: Consumer<Tracker>) : Thread(name) {
+class TrackersUDPServer(
+	private val port: Int,
+	name: String,
+	private val smolReceiverHub: SmolReceiverHub,
+	private val trackersConsumer: Consumer<Tracker>,
+) : Thread(name) {
 	private val random = Random()
 	private val connections: MutableList<UDPDevice> = FastList()
 	private val connectionsByAddress: MutableMap<SocketAddress, UDPDevice> = HashMap()
@@ -51,6 +61,8 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 		emptyList()
 	}
 	private val parser = UDPProtocolParser()
+	private val smolDatagramGate = SmolGatewayDatagramGate()
+	private var smolServerSequence = 0u
 
 	// 1500 is a common network MTU. 1472 is the maximum size of a UDP packet (1500 - 20 for IPv4 header - 8 for UDP header)
 	private val rcvBuffer = ByteArray(1500 - 20 - 8)
@@ -59,6 +71,48 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 	// Gets initialized in this.run()
 	private lateinit var socket: DatagramSocket
 	private var lastKeepup = System.currentTimeMillis()
+
+	private fun sendSmolControl(received: DatagramPacket, request: SmolGatewayMessage, kind: SmolGatewayKind) {
+		val response = SmolGatewayProtocol.encode(
+			SmolGatewayMessage(
+				kind = kind,
+				gatewayId = request.gatewayId,
+				bootId = request.bootId,
+				sequence = smolServerSequence++,
+			),
+		)
+		socket.send(DatagramPacket(response, response.size, received.socketAddress))
+	}
+
+	/** Returns true for every SVW1 packet, including malformed ones. */
+	private fun processSmolPacket(received: DatagramPacket): Boolean {
+		if (!SmolGatewayProtocol.hasMagic(received.data, received.length)) return false
+		val message = SmolGatewayProtocol.decode(received.data, received.length)
+		if (message == null) {
+			LogManager.warning("[TrackerServer] Rejected malformed Smol gateway datagram from ${received.socketAddress}")
+			return true
+		}
+		val sourceId = "wifi:${message.gatewayIdString}"
+		when (message.kind) {
+			SmolGatewayKind.DISCOVER -> sendSmolControl(received, message, SmolGatewayKind.OFFER)
+
+			SmolGatewayKind.HELLO -> {
+				smolReceiverHub.sourceConnected(sourceId)
+				sendSmolControl(received, message, SmolGatewayKind.ACK)
+			}
+
+			SmolGatewayKind.REPORT_BATCH -> {
+				smolReceiverHub.touchSource(sourceId)
+				if (smolDatagramGate.accept(message)) {
+					for (report in message.reports) smolReceiverHub.ingest(sourceId, report)
+				}
+				sendSmolControl(received, message, SmolGatewayKind.ACK)
+			}
+
+			SmolGatewayKind.OFFER, SmolGatewayKind.ACK -> Unit
+		}
+		return true
+	}
 
 	private fun setUpNewConnection(handshakePacket: DatagramPacket, handshake: UDPPacket3Handshake) {
 		LogManager.info("[TrackerServer] Handshake received from ${handshakePacket.address}:${handshakePacket.port}")
@@ -317,12 +371,14 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 					}
 					received = DatagramPacket(rcvBuffer, rcvBuffer.size)
 					socket.receive(received)
-					bb.limit(received.length)
-					bb.rewind()
-					val connection = synchronized(connections) { connectionsByAddress[received.socketAddress] }
-					parser.parse(bb, connection)
-						.filterNotNull()
-						.forEach { processPacket(received, it, connection) }
+					if (!processSmolPacket(received)) {
+						bb.limit(received.length)
+						bb.rewind()
+						val connection = synchronized(connections) { connectionsByAddress[received.socketAddress] }
+						parser.parse(bb, connection)
+							.filterNotNull()
+							.forEach { processPacket(received, it, connection) }
+					}
 
 					queues.forEach { (t, p) ->
 						val q = p.firstOrNull() ?: return@forEach
@@ -343,6 +399,7 @@ class TrackersUDPServer(private val port: Int, name: String, private val tracker
 						e,
 					)
 				}
+				smolReceiverHub.expireSources(System.nanoTime() / 1_000_000, 3000)
 				if (lastKeepup + 500 < System.currentTimeMillis()) {
 					lastKeepup = System.currentTimeMillis()
 					synchronized(connections) {

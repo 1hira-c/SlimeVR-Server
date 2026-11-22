@@ -104,6 +104,7 @@ tasks.shadowJar {
 		exclude(dependency("net.java.dev.jna:.*:.*"))
 		exclude(dependency("com.google.flatbuffers:flatbuffers-java:.*"))
 		exclude(dependency("com.melloware:jintellitype:.*"))
+		exclude(dependency("io.klogging:slf4j-klogging:.*"))
 		exclude(dependency("com.github.HannahPadd:DbusGlobalShortcutsWayland:.*"))
 
 		exclude(project(":solarxr-protocol:generated"))

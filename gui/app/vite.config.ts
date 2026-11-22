@@ -60,6 +60,7 @@ export default defineConfig({
     i18nHotReload(),
     visualizer() as PluginOption,
     sentryVitePlugin({
+      telemetry: false,
       org: 'slimevr',
       project: 'slimevr-server-gui-react',
       // A forced test release never uploads to the real project

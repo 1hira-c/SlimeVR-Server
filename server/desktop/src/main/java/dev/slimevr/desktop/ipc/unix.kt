@@ -81,7 +81,7 @@ private fun readFully(channel: SocketChannel, buf: ByteBuffer): Boolean {
 	return true
 }
 
-private class FramedWriter(private val channel: SocketChannel) {
+internal class FramedWriter(private val channel: SocketChannel) {
 	private val header = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
 	private val payload = ByteBuffer.allocate(MAX_FRAME_SIZE)
 	private val gather = arrayOf(header, payload)
@@ -90,7 +90,13 @@ private class FramedWriter(private val channel: SocketChannel) {
 		val len = frame.size.toInt()
 		if (len > MAX_FRAME_SIZE) throw IOException("Frame too large to send: ${len + 4} bytes")
 		payload.clear().limit(len)
-		frame.read(payload.array(), 0, len)
+		// Okio reads at most one segment per call; skeleton frames exceed 8 KiB.
+		var done = 0
+		while (done < len) {
+			val read = frame.read(payload.array(), done, len - done)
+			check(read > 0) { "IPC frame ended before its declared length" }
+			done += read
+		}
 
 		header.clear()
 		header.putInt(len + 4)

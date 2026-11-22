@@ -204,7 +204,9 @@ fun main(args: Array<String>) = runBlocking<Unit>(appCoroutineExceptionHandler +
 		appContext.startObserving()
 		registerErrorReportSnapshots(appContext)
 
-		createDesktopHIDManager(appContext, this)
+		if (System.getenv("SLIMEVR_DISABLE_HID") != "1") {
+			createDesktopHIDManager(appContext, this)
+		}
 		launch { createDesktopKeybindManager(appContext, this) }
 		launch { createSolarXRWebsocketServer(appContext) }
 		launch { createIpcServers(appContext) }
